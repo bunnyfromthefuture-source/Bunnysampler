@@ -38,9 +38,9 @@ jobs:
         run: |
           VST=$(find build -maxdepth 6 -name "*.vst3" | head -1)
           echo "Found: $VST"
-          mkdir -p out && ditto -c -k --keepParent "$VST" out/MUMS-Sampler-mac.vst3.zip
+          mkdir -p out && ditto -c -k --keepParent "$VST" out/SamplePlayer87-mac.vst3.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MUMS-Sampler-${{ runner.os }}
+          name: SamplePlayer87-${{ runner.os }}
           path: out/
