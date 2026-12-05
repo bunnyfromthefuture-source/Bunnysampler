@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SamplePlayer87 VERSION 0.2.0)
+project(SamplePlayer87 VERSION 0.2.1)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,12 @@ juce_add_plugin(SamplePlayer87
     FORMATS VST3
     COPY_PLUGIN_AFTER_BUILD FALSE
     PRODUCT_NAME "Sample Player '87")
+
+# MSBuild on Windows breaks on an apostrophe in the name of the internal static library,
+# so that library gets a plain name. The plugin itself is still "Sample Player '87".
+set_target_properties(SamplePlayer87 PROPERTIES
+    OUTPUT_NAME "SamplePlayer87_SharedCode"
+    ARCHIVE_OUTPUT_NAME "SamplePlayer87_SharedCode")
 
 target_sources(SamplePlayer87 PRIVATE
     Source/SampleLibrary.cpp
