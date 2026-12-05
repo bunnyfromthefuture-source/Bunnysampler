@@ -3,6 +3,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <cstring>
 
 namespace
 {
@@ -25,7 +26,6 @@ int semitone (char letter)
     }
 }
 
-// "Violin _w_vib_ A#4" -> prefix "Violin _w_vib_", midi 70.  "A5-2" = alternate take.
 bool parseName (const juce::String& stem, juce::String& prefix, int& midi, int& alt)
 {
     static const std::regex rx (R"(^(.*?)\s+([A-G])([#b]?)(\d)(?:-(\d+))?$)");
@@ -81,8 +81,8 @@ AiffLoop readAiffLoop (const juce::File& f)
         }
         else if (std::memcmp (id, "INST", 4) == 0)
         {
-            in.skipNextBytes (8);                       // note,detune,lo/hi note,lo/hi vel,gain
-            mode    = (juce::uint16) in.readShortBigEndian();   // sustain loop play mode
+            in.skipNextBytes (8);
+            mode    = (juce::uint16) in.readShortBigEndian();
             beginId = in.readShortBigEndian();
             endId   = in.readShortBigEndian();
         }
@@ -97,7 +97,35 @@ AiffLoop readAiffLoop (const juce::File& f)
     }
     return out;
 }
+
+juce::String classify (const juce::String& folderName)
+{
+    const auto n = folderName.toLowerCase();
+    auto starts = [&] (std::initializer_list<const char*> keys)
+    {
+        for (auto* k : keys) if (n.startsWith (k)) return true;
+        return false;
+    };
+
+    if (starts ({ "harpsi", "piano", "celesta", "org baroq" })) return "Keyboards";
+    if (starts ({ "harp", "archlute", "class gtr" }))           return "Plucked Strings";
+    if (starts ({ "violin", "viola", "viol", "cello", "dbl bass" })) return "Bowed Strings";
+    if (starts ({ "flute", "piccolo", "oboe", "clarinet", "contrabass clarinet", "bassoon",
+                  "contrabassoon", "english horn", "recrdr", "crumhorn", "shawm" })) return "Woodwinds";
+    if (starts ({ "french horn", "trumpet", "trombone", "tuba", "cornett" })) return "Brass";
+    if (starts ({ "marimba", "xylophone", "vibraphone", "glockenspiel", "crotales", "tubular bell" }))
+        return "Tuned Percussion";
+    if (starts ({ "percussion", "tympani", "cymbal", "gong", "waterphone" })) return "Percussion";
+    return "Other";
+}
 } // namespace
+
+const juce::StringArray& familyNames()
+{
+    static const juce::StringArray names { "Keyboards", "Bowed Strings", "Plucked Strings", "Woodwinds",
+                                           "Brass", "Tuned Percussion", "Percussion", "Other" };
+    return names;
+}
 
 juce::String midiNoteName (int midi)
 {
@@ -119,14 +147,12 @@ std::vector<PatchDef> scanLibrary (const juce::File& rootIn)
             files.sort();
             if (files.isEmpty()) continue;
 
-            PatchDef patch;
-            patch.folder = dir;
-            patch.name = tidy (dir.getFileName().replace (" Samples", ""));
+            const auto folderName = tidy (dir.getFileName().replace (" Samples", ""));
+            const auto family = classify (folderName);
 
             struct Tmp { juce::String name; std::vector<SampleDef> samples; };
             std::vector<Tmp> pitched;
             std::vector<SampleDef> unpitched;
-            std::map<juce::String, std::set<int>> seenRoots;
 
             for (auto& f : files)
             {
@@ -135,7 +161,7 @@ std::vector<PatchDef> scanLibrary (const juce::File& rootIn)
 
                 if (parseName (stem, prefix, midi, alt))
                 {
-                    if (alt != 1) continue;                  // skip alternate takes ("A5-2")
+                    if (alt != 1) continue;                      // skip alternate takes ("A5-2")
                     auto name = tidy (prefix);
                     int layer = 0;
                     std::smatch m;
@@ -161,20 +187,29 @@ std::vector<PatchDef> scanLibrary (const juce::File& rootIn)
                 }
             }
 
+            const int numVariations = (int) pitched.size() + (unpitched.empty() ? 0 : 1);
+
             for (auto& t : pitched)
             {
-                VariationDef v; v.name = t.name.isEmpty() ? patch.name : t.name;
-                v.pitched = true; v.samples = std::move (t.samples);
-                patch.variations.push_back (std::move (v));
+                PatchDef pd;
+                pd.folder = dir; pd.family = family;
+                pd.name = (numVariations == 1 || t.name.isEmpty()) ? folderName : t.name;
+                pd.variation.name = pd.name;
+                pd.variation.pitched = true;
+                pd.variation.samples = std::move (t.samples);
+                result.push_back (std::move (pd));
             }
             if (! unpitched.empty())
             {
-                VariationDef v; v.name = "Sounds (one per key)"; v.pitched = false;
+                PatchDef pd;
+                pd.folder = dir; pd.family = family;
+                pd.name = numVariations == 1 ? folderName : folderName + " sounds";
+                pd.variation.name = pd.name;
+                pd.variation.pitched = false;
                 int key = 36;
-                for (auto& d : unpitched) { d.key = juce::jmin (127, key++); v.samples.push_back (d); }
-                patch.variations.push_back (std::move (v));
+                for (auto& d : unpitched) { d.key = juce::jmin (127, key++); pd.variation.samples.push_back (d); }
+                result.push_back (std::move (pd));
             }
-            result.push_back (std::move (patch));
         }
         return result;
     };
@@ -182,6 +217,20 @@ std::vector<PatchDef> scanLibrary (const juce::File& rootIn)
     auto res = collect (rootIn);
     if (res.empty() && rootIn.getChildFile ("Samples").isDirectory())
         res = collect (rootIn.getChildFile ("Samples"));
+
+    const auto& fams = familyNames();
+    std::stable_sort (res.begin(), res.end(), [&] (const PatchDef& a, const PatchDef& b)
+    {
+        const int fa = fams.indexOf (a.family), fb = fams.indexOf (b.family);
+        if (fa != fb) return fa < fb;
+        return a.name.compareNatural (b.name) < 0;
+    });
+
+    // make names unique
+    for (size_t i = 1; i < res.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (res[i].name == res[j].name) { res[i].name << " (2)"; break; }
+
     return res;
 }
 
@@ -192,71 +241,56 @@ std::shared_ptr<Patch> loadPatch (const PatchDef& def, const std::function<bool(
 
     auto patch = std::make_shared<Patch>();
     patch->name = def.name;
+    patch->pitched = def.variation.pitched;
 
-    for (auto& vd : def.variations)
+    for (auto& sd : def.variation.samples)
     {
-        Variation var; var.name = vd.name; var.pitched = vd.pitched;
+        if (shouldCancel && shouldCancel()) return nullptr;
 
-        for (auto& sd : vd.samples)
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (sd.file));
+        if (r == nullptr || r->lengthInSamples <= 0) continue;
+
+        auto s = std::make_unique<Sample>();
+        const int ch = juce::jmin (2, (int) r->numChannels);
+        const int len = (int) r->lengthInSamples;
+        s->audio.setSize (ch, len);
+        r->read (&s->audio, 0, len, 0, true, ch > 1);
+        s->sampleRate = r->sampleRate;
+        s->root = patch->pitched ? sd.root : sd.key;
+        s->layer = sd.layer;
+
+        auto lp = readAiffLoop (sd.file);
+        if (lp.valid && lp.start >= 0 && lp.end <= len && (lp.end - lp.start) >= 64)
         {
-            if (shouldCancel && shouldCancel()) return nullptr;
-
-            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (sd.file));
-            if (r == nullptr || r->lengthInSamples <= 0) continue;
-
-            auto s = std::make_unique<Sample>();
-            const int ch = juce::jmin (2, (int) r->numChannels);
-            const int len = (int) r->lengthInSamples;
-            s->audio.setSize (ch, len);
-            r->read (&s->audio, 0, len, 0, true, ch > 1);
-            s->sampleRate = r->sampleRate;
-            s->root = vd.pitched ? sd.root : sd.key;
-
-            auto lp = readAiffLoop (sd.file);
-            if (lp.valid && lp.start >= 0 && lp.end <= len && (lp.end - lp.start) >= 64)
-            {
-                s->hasLoop = true; s->loopStart = lp.start; s->loopEnd = lp.end;
-            }
-            s->lowKey = s->highKey = s->root;
-            // temporarily stash the layer in velLo/velHi (resolved below)
-            s->velLo = sd.layer;
-            var.samples.push_back (std::move (s));
+            s->hasLoop = true; s->loopStart = lp.start; s->loopEnd = lp.end;
         }
+        s->lowKey = s->highKey = s->root;
+        patch->samples.push_back (std::move (s));
+    }
 
-        if (vd.pitched)
+    if (patch->pitched)
+    {
+        std::set<int> layers;
+        for (auto& s : patch->samples) layers.insert (s->layer);
+        const bool twoLayers = layers.count (1) && layers.count (2);
+
+        for (int layer : layers)
         {
-            std::set<int> layers;
-            for (auto& s : var.samples) layers.insert (s->velLo);
+            std::vector<Sample*> group;
+            for (auto& s : patch->samples) if (s->layer == layer) group.push_back (s.get());
+            std::sort (group.begin(), group.end(), [] (Sample* a, Sample* b) { return a->root < b->root; });
 
-            const bool twoLayers = layers.count (1) && layers.count (2);
-
-            for (int layer : layers)
+            for (size_t i = 0; i < group.size(); ++i)
             {
-                std::vector<Sample*> group;
-                for (auto& s : var.samples) if (s->velLo == layer) group.push_back (s.get());
-                std::sort (group.begin(), group.end(), [] (Sample* a, Sample* b) { return a->root < b->root; });
-                // remove duplicate roots
-                group.erase (std::unique (group.begin(), group.end(),
-                             [] (Sample* a, Sample* b) { return a->root == b->root; }), group.end());
-
-                for (size_t i = 0; i < group.size(); ++i)
-                {
-                    group[i]->lowKey  = (i == 0) ? 0 : (group[i - 1]->root + group[i]->root) / 2 + 1;
-                    group[i]->highKey = (i + 1 == group.size()) ? 127 : (group[i]->root + group[i + 1]->root) / 2;
-                }
-            }
-            for (auto& s : var.samples)
-            {
-                const int layer = s->velLo;
-                s->velLo = (twoLayers && layer == 2) ? 91 : 1;
-                s->velHi = (twoLayers && layer == 1) ? 90 : 127;
+                group[i]->lowKey  = (i == 0) ? 0 : (group[i - 1]->root + group[i]->root) / 2 + 1;
+                group[i]->highKey = (i + 1 == group.size()) ? 127 : (group[i]->root + group[i + 1]->root) / 2;
             }
         }
-        else
+        for (auto& s : patch->samples)
         {
-            for (auto& s : var.samples) { s->velLo = 1; s->velHi = 127; }
+            s->velLo = (twoLayers && s->layer == 2) ? 91 : 1;
+            s->velHi = (twoLayers && s->layer == 1) ? 90 : 127;
         }
-        patch->variations.push_back (std::move (var));
     }
     return patch;
 }

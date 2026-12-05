@@ -12,7 +12,7 @@ struct SampleDef
     int root = 60;        // MIDI note parsed from the file name (pitched)
     int key = -1;         // fixed key (unpitched sounds)
     int layer = 0;        // 0 = single, 1 = mf/soft, 2 = ff/loud
-    juce::String label;   // human-readable name
+    juce::String label;
 };
 
 struct VariationDef
@@ -22,14 +22,17 @@ struct VariationDef
     std::vector<SampleDef> samples;
 };
 
+// One entry in the instrument list (an instrument folder, or one articulation of it).
 struct PatchDef
 {
     juce::String name;
+    juce::String family;
     juce::File folder;
-    std::vector<VariationDef> variations;
+    VariationDef variation;
 };
 
 std::vector<PatchDef> scanLibrary (const juce::File& root);
+const juce::StringArray& familyNames();
 
 // ---- Loaded audio ----------------------------------------------------------
 struct Sample
@@ -39,25 +42,18 @@ struct Sample
     int root = 60;
     int lowKey = 0, highKey = 127;
     int velLo = 1, velHi = 127;
+    int layer = 0;
     bool hasLoop = false;
     int loopStart = 0, loopEnd = 0;   // [start, end)
 };
 
-struct Variation
+struct Patch
 {
     juce::String name;
     bool pitched = true;
     std::vector<std::unique_ptr<Sample>> samples;
 };
 
-struct Patch
-{
-    juce::String name;
-    std::vector<Variation> variations;
-};
-
-// Reads every file of the patch. Returns nullptr if cancelled.
 std::shared_ptr<Patch> loadPatch (const PatchDef& def, const std::function<bool()>& shouldCancel);
 
-// Note helper (C4 = 60)
-juce::String midiNoteName (int midi);
+juce::String midiNoteName (int midi);   // C4 = 60

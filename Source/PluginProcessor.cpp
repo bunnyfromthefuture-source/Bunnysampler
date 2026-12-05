@@ -1,68 +1,133 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
-juce::AudioProcessorValueTreeState::ParameterLayout MumsAudioProcessor::createLayout()
+namespace
+{
+inline float hermite (float xm1, float x0, float x1, float x2, float t)
+{
+    const float c1 = 0.5f * (x1 - xm1);
+    const float c2 = xm1 - 2.5f * x0 + 2.f * x1 - 0.5f * x2;
+    const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+}
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout SamplePlayerProcessor::createLayout()
 {
     using namespace juce;
+    using Attr = AudioParameterFloatAttributes;
+
+    auto msText = [] (float v, int) { return v >= 1000.f ? String (v / 1000.f, 2) + " s"
+                                                          : String (roundToInt (v)) + " ms"; };
+    auto msParse = [] (const String& t)
+    {
+        const float v = t.getFloatValue();
+        if (t.containsIgnoreCase ("ms")) return v;
+        if (t.containsIgnoreCase ("s"))  return v * 1000.f;
+        return v;
+    };
+    auto dbText  = [] (float v, int) { return String (v, 1) + " dB"; };
+    auto dbParse = [] (const String& t) { return t.getFloatValue(); };
+    auto pctText = [] (float v, int) { return String (roundToInt (v)) + " %"; };
+    auto pctParse = [] (const String& t) { return t.getFloatValue(); };
+    auto kneeText = [] (float v, int)
+    {
+        const int pct = roundToInt (std::abs (v - 0.5f) * 200.f);
+        if (pct == 0) return String ("Natural");
+        return String (v < 0.5f ? "Early " : "Late ") + String (pct) + "%";
+    };
+    auto kneeParse = [] (const String& t)
+    {
+        const float n = t.getFloatValue() / 200.f;
+        if (t.containsIgnoreCase ("early")) return 0.5f - n;
+        if (t.containsIgnoreCase ("late"))  return 0.5f + n;
+        return 0.5f;
+    };
+
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
     p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "gain", 1 }, "Gain",
-                 NormalisableRange<float> (-36.f, 12.f, 0.1f), 0.f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "attack", 1 }, "Attack (ms)",
-                 NormalisableRange<float> (0.f, 2000.f, 0.1f, 0.4f), 0.f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "release", 1 }, "Release (ms)",
-                 NormalisableRange<float> (5.f, 5000.f, 1.f, 0.4f), 250.f));
+                 NormalisableRange<float> (-36.f, 12.f, 0.1f), -6.f,
+                 Attr().withStringFromValueFunction (dbText).withValueFromStringFunction (dbParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "attack", 1 }, "Attack",
+                 NormalisableRange<float> (0.f, 2000.f, 0.1f, 0.4f), 0.f,
+                 Attr().withStringFromValueFunction (msText).withValueFromStringFunction (msParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "decay", 1 }, "Decay",
+                 NormalisableRange<float> (10.f, 10000.f, 1.f, 0.35f), 1500.f,
+                 Attr().withStringFromValueFunction (msText).withValueFromStringFunction (msParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "sustain", 1 }, "Sustain",
+                 NormalisableRange<float> (-60.f, 0.f, 0.1f), 0.f,
+                 Attr().withStringFromValueFunction (dbText).withValueFromStringFunction (dbParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "release", 1 }, "Release",
+                 NormalisableRange<float> (5.f, 10000.f, 1.f, 0.4f), 300.f,
+                 Attr().withStringFromValueFunction (msText).withValueFromStringFunction (msParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "knee", 1 }, "Knee",
+                 NormalisableRange<float> (0.f, 1.f, 0.001f), 0.5f,
+                 Attr().withStringFromValueFunction (kneeText).withValueFromStringFunction (kneeParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "xfade", 1 }, "Loop Crossfade",
+                 NormalisableRange<float> (0.f, 500.f, 1.f, 0.5f), 30.f,
+                 Attr().withStringFromValueFunction (msText).withValueFromStringFunction (msParse)));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "velocity", 1 }, "Velocity Sensitivity",
+                 NormalisableRange<float> (0.f, 100.f, 1.f), 70.f,
+                 Attr().withStringFromValueFunction (pctText).withValueFromStringFunction (pctParse)));
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "channel", 1 }, "Channels",
                  StringArray { "Stereo", "Left (dry)", "Right (ambient)", "Mono" }, 0));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "loop", 1 }, "Sustain loop", true));
     return { p.begin(), p.end() };
 }
 
-MumsAudioProcessor::MumsAudioProcessor()
+SamplePlayerProcessor::SamplePlayerProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "STATE", createLayout())
 {
-    pGain    = apvts.getRawParameterValue ("gain");
-    pAttack  = apvts.getRawParameterValue ("attack");
-    pRelease = apvts.getRawParameterValue ("release");
-    pChannel = apvts.getRawParameterValue ("channel");
-    pLoop    = apvts.getRawParameterValue ("loop");
+    pGain     = apvts.getRawParameterValue ("gain");
+    pAttack   = apvts.getRawParameterValue ("attack");
+    pDecay    = apvts.getRawParameterValue ("decay");
+    pSustain  = apvts.getRawParameterValue ("sustain");
+    pRelease  = apvts.getRawParameterValue ("release");
+    pKnee     = apvts.getRawParameterValue ("knee");
+    pXfade    = apvts.getRawParameterValue ("xfade");
+    pVelocity = apvts.getRawParameterValue ("velocity");
+    pChannel  = apvts.getRawParameterValue ("channel");
+    pLoop     = apvts.getRawParameterValue ("loop");
 }
 
-MumsAudioProcessor::~MumsAudioProcessor()
+SamplePlayerProcessor::~SamplePlayerProcessor()
 {
     pool.removeAllJobs (true, 20000);
 }
 
-bool MumsAudioProcessor::isBusesLayoutSupported (const BusesLayout& l) const
+bool SamplePlayerProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 {
     return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
-void MumsAudioProcessor::prepareToPlay (double sr, int)
+void SamplePlayerProcessor::prepareToPlay (double sr, int)
 {
     currentSR = sr;
     for (auto& v : voices) v.active = false;
+    pedalDown = false;
+    bendSemis = 0.0;
 }
 
 // ------------------------------------------------------------------ library
-void MumsAudioProcessor::setStatus (const juce::String& s)
+void SamplePlayerProcessor::setStatus (const juce::String& s)
 {
     const juce::ScopedLock sl (statusLock);
     status = s;
 }
 
-juce::String MumsAudioProcessor::getStatus() const
+juce::String SamplePlayerProcessor::getStatus() const
 {
     const juce::ScopedLock sl (statusLock);
     return status;
 }
 
-juce::File MumsAudioProcessor::getLibraryFolder() const
+juce::File SamplePlayerProcessor::getLibraryFolder() const
 {
     return juce::File (apvts.state.getProperty ("libraryPath", "").toString());
 }
 
-void MumsAudioProcessor::setLibraryFolder (const juce::File& folder)
+void SamplePlayerProcessor::setLibraryFolder (const juce::File& folder)
 {
     catalog = scanLibrary (folder);
     selectedPatch = -1;
@@ -76,7 +141,6 @@ void MumsAudioProcessor::setLibraryFolder (const juce::File& folder)
     }
     setStatus ("Found " + juce::String ((int) catalog.size()) + " instruments");
 
-    // restore previous patch if the name matches, else first one
     const auto wanted = apvts.state.getProperty ("patchName", "").toString();
     int idx = 0;
     for (int i = 0; i < (int) catalog.size(); ++i)
@@ -84,16 +148,7 @@ void MumsAudioProcessor::setLibraryFolder (const juce::File& folder)
     selectPatch (idx);
 }
 
-void MumsAudioProcessor::setVariation (int v)
-{
-    variation = v;
-    if (selectedPatch >= 0 && selectedPatch < (int) catalog.size()
-        && v >= 0 && v < (int) catalog[(size_t) selectedPatch].variations.size())
-        apvts.state.setProperty ("variationName",
-                                 catalog[(size_t) selectedPatch].variations[(size_t) v].name, nullptr);
-}
-
-void MumsAudioProcessor::selectPatch (int index)
+void SamplePlayerProcessor::selectPatch (int index)
 {
     if (index < 0 || index >= (int) catalog.size()) return;
     selectedPatch = index;
@@ -101,14 +156,8 @@ void MumsAudioProcessor::selectPatch (int index)
     const auto& def = catalog[(size_t) index];
     apvts.state.setProperty ("patchName", def.name, nullptr);
 
-    // restore variation by name if possible
-    int v = 0;
-    const auto vn = apvts.state.getProperty ("variationName", "").toString();
-    for (int i = 0; i < (int) def.variations.size(); ++i)
-        if (def.variations[(size_t) i].name == vn) { v = i; break; }
-    variation = v;
-
     const int gen = ++loadGen;
+    loading = true;
     setStatus ("Loading " + def.name + " ...");
     sendChangeMessage();
 
@@ -118,34 +167,31 @@ void MumsAudioProcessor::selectPatch (int index)
         auto p = loadPatch (copy, [this, gen] { return gen != loadGen.load(); });
         if (p == nullptr || gen != loadGen.load()) return;
 
-        int n = 0;
-        for (auto& v : p->variations) n += (int) v.samples.size();
+        const int n = (int) p->samples.size();
 
         std::shared_ptr<const Patch> newPatch = p;
         auto old = std::atomic_exchange (&current, newPatch);
         {
-            // Keep old patch alive off the audio thread until nobody else uses it.
+            // Keep the old patch alive off the audio thread until nobody uses it.
             std::lock_guard<std::mutex> lock (retiredMutex);
             if (old) retired.push_back (std::move (old));
             retired.erase (std::remove_if (retired.begin(), retired.end(),
                            [] (const std::shared_ptr<const Patch>& x) { return x.use_count() == 1; }),
                            retired.end());
         }
-        setStatus ("Loaded " + copy.name + " (" + juce::String (n) + " samples)");
+        loading = false;
+        setStatus ("Loaded " + copy.name + "  (" + juce::String (n) + " samples)");
         sendChangeMessage();
     });
 }
 
-// ------------------------------------------------------------------ audio
-void MumsAudioProcessor::startVoice (int note, int velocity)
+// ------------------------------------------------------------------ voices
+void SamplePlayerProcessor::startVoice (int note, int velocity)
 {
-    if (audioPatch == nullptr || audioPatch->variations.empty()) return;
-
-    const int vi = juce::jlimit (0, (int) audioPatch->variations.size() - 1, variation.load());
-    const auto& var = audioPatch->variations[(size_t) vi];
+    if (audioPatch == nullptr || audioPatch->samples.empty()) return;
 
     const Sample* best = nullptr;
-    for (auto& sp : var.samples)
+    for (auto& sp : audioPatch->samples)
         if (note >= sp->lowKey && note <= sp->highKey && velocity >= sp->velLo && velocity <= sp->velHi)
         { best = sp.get(); break; }
     if (best == nullptr) return;
@@ -158,46 +204,117 @@ void MumsAudioProcessor::startVoice (int note, int velocity)
         for (auto& v : voices) if (v.age < slot->age) slot = &v;
     }
 
-    const float atkMs = pAttack->load(), relMs = pRelease->load();
+    const float sens = pVelocity->load() * 0.01f;
+    const float vg = std::pow ((float) velocity / 127.f, 0.8f);
+
     slot->s = best;
     slot->pos = 0.0;
-    slot->ratio = (var.pitched ? std::pow (2.0, (note - best->root) / 12.0) : 1.0)
+    slot->ratio = (audioPatch->pitched ? std::pow (2.0, (note - best->root) / 12.0) : 1.0)
                   * best->sampleRate / currentSR;
-    slot->velGain = std::pow ((float) velocity / 127.f, 0.8f);
-    slot->env = atkMs <= 0.5f ? 1.f : 0.f;
-    slot->atkInc = 1.f / (float) juce::jmax (1.0, atkMs * 0.001 * currentSR);
-    slot->relDec = 1.f / (float) juce::jmax (1.0, relMs * 0.001 * currentSR);
+    slot->velGain = (1.f - sens) + sens * vg;
+    slot->stage = Stage::Attack;
+    slot->phase = 0.f;
+    slot->env = 0.f;
+    slot->envStep = 0.f;
+    slot->ctr = 0;
     slot->active = true;
-    slot->releasing = false;
-    slot->ignoreOff = ! var.pitched;     // one-shot percussion ignores note-off
-    slot->loop = best->hasLoop && pLoop->load() > 0.5f;
+    slot->finished = false;
+    slot->ignoreOff = ! audioPatch->pitched;     // one-shot percussion ignores note-off
+    slot->keyDown = true;
+    slot->pedalHeld = false;
     slot->note = note;
-    slot->chanMode = (int) pChannel->load();
     slot->age = ++ageCounter;
 }
 
-void MumsAudioProcessor::handleMessage (const juce::MidiMessage& m)
+void SamplePlayerProcessor::releaseVoice (Voice& v)
+{
+    if (! v.active || v.stage == Stage::Release) return;
+    v.stage = Stage::Release;
+    v.phase = 0.f;
+    v.relStart = v.env;
+    v.relSamples = (float) juce::jmax (1.0, pRelease->load() * 0.001 * currentSR);
+    v.q = envelope::kneeToExponent (pKnee->load());
+    v.ctr = 0;
+}
+
+float SamplePlayerProcessor::tickEnvelope (Voice& v, const EnvParams& ep)
+{
+    constexpr float dt = (float) kEnvTick;
+    switch (v.stage)
+    {
+        case Stage::Attack:
+            if (ep.atkSamples <= dt) { v.stage = Stage::Decay; v.phase = 0.f; return 1.f; }
+            v.phase += dt / ep.atkSamples;
+            if (v.phase >= 1.f) { v.stage = Stage::Decay; v.phase = 0.f; return 1.f; }
+            return v.phase;
+
+        case Stage::Decay:
+            if (ep.susDb > -0.05f) return 1.f;
+            v.phase += dt / juce::jmax (1.f, ep.decSamples);
+            if (v.phase >= 1.f) { v.phase = 1.f; return ep.susGain; }
+            return envelope::decayGain (v.phase, ep.susDb);
+
+        case Stage::Release:
+            v.phase += dt / v.relSamples;
+            if (v.phase >= 1.f) { v.finished = true; return 0.f; }
+            return v.relStart * envelope::releaseGain (v.phase, v.q);
+    }
+    return 0.f;
+}
+
+void SamplePlayerProcessor::handleMessage (const juce::MidiMessage& m)
 {
     if (m.isNoteOn())
+    {
         startVoice (m.getNoteNumber(), m.getVelocity());
+    }
     else if (m.isNoteOff())
     {
         for (auto& v : voices)
-            if (v.active && v.note == m.getNoteNumber() && ! v.releasing && ! v.ignoreOff)
-                v.releasing = true;
+            if (v.active && v.keyDown && v.note == m.getNoteNumber())
+            {
+                v.keyDown = false;
+                if (v.ignoreOff) continue;
+                if (pedalDown) v.pedalHeld = true; else releaseVoice (v);
+            }
+    }
+    else if (m.isController() && m.getControllerNumber() == 64)
+    {
+        const bool down = m.getControllerValue() >= 64;
+        if (pedalDown && ! down)
+            for (auto& v : voices)
+                if (v.pedalHeld) { v.pedalHeld = false; releaseVoice (v); }
+        pedalDown = down;
+    }
+    else if (m.isPitchWheel())
+    {
+        bendSemis = (m.getPitchWheelValue() - 8192) / 8192.0 * 2.0;
     }
     else if (m.isAllNotesOff() || m.isAllSoundOff())
     {
-        for (auto& v : voices) v.releasing = true;
+        pedalDown = false;
+        for (auto& v : voices) { v.pedalHeld = false; releaseVoice (v); }
     }
 }
 
-void MumsAudioProcessor::renderVoices (juce::AudioBuffer<float>& buf, int start, int num)
+void SamplePlayerProcessor::renderVoices (juce::AudioBuffer<float>& buf, int start, int num)
 {
     if (num <= 0) return;
     float* outL = buf.getWritePointer (0, start);
     float* outR = buf.getWritePointer (1, start);
-    const float masterGain = juce::Decibels::decibelsToGain (pGain->load());
+
+    EnvParams ep;
+    ep.atkSamples = (float) (pAttack->load() * 0.001 * currentSR);
+    ep.decSamples = (float) (pDecay->load() * 0.001 * currentSR);
+    ep.susDb      = pSustain->load();
+    ep.susGain    = envelope::dbToGain (ep.susDb);
+    ep.xfSamples  = (int) (pXfade->load() * 0.001 * currentSR);
+
+    const float master = juce::Decibels::decibelsToGain (pGain->load());
+    const double bend = std::pow (2.0, bendSemis / 12.0);
+    const int chanMode = (int) pChannel->load();
+    const bool loopOn = pLoop->load() > 0.5f;
+    constexpr float halfPi = juce::MathConstants<float>::halfPi;
 
     for (auto& v : voices)
     {
@@ -208,29 +325,52 @@ void MumsAudioProcessor::renderVoices (juce::AudioBuffer<float>& buf, int start,
         const float* c0 = s.audio.getReadPointer (0);
         const float* c1 = s.audio.getNumChannels() > 1 ? s.audio.getReadPointer (1) : c0;
 
+        const bool loop = loopOn && s.hasLoop;
+        const int ls = s.loopStart, le = s.loopEnd, ll = le - ls;
+        const int xf = loop ? juce::jmin (ep.xfSamples, ls, ll / 2) : 0;
+        const double ratio = v.ratio * bend;
+
+        auto idx = [&] (int k)
+        {
+            if (loop && k >= le) k = ls + (k - le) % ll;
+            return juce::jlimit (0, len - 1, k);
+        };
+        auto readCh = [&] (const float* c, double p)
+        {
+            const int ip = (int) p;
+            const float fr = (float) (p - ip);
+            return hermite (c[idx (ip - 1)], c[idx (ip)], c[idx (ip + 1)], c[idx (ip + 2)], fr);
+        };
+
         for (int i = 0; i < num; ++i)
         {
-            if (v.releasing)
+            if (v.ctr <= 0)
             {
-                v.env -= v.relDec;
-                if (v.env <= 0.f) { v.active = false; break; }
+                const float target = tickEnvelope (v, ep);
+                if (v.finished) { v.active = false; break; }
+                v.envStep = (target - v.env) / (float) kEnvTick;
+                v.ctr = kEnvTick;
             }
-            else if (v.env < 1.f)
-                v.env = juce::jmin (1.f, v.env + v.atkInc);
+            v.env += v.envStep;
+            --v.ctr;
 
-            const int ip = (int) v.pos;
-            if (ip >= len) { v.active = false; break; }
+            if (v.pos >= (double) len) { v.active = false; break; }
 
-            int i1 = ip + 1;
-            if (v.loop && i1 >= s.loopEnd) i1 = s.loopStart + (i1 - s.loopEnd);
-            if (i1 >= len) i1 = len - 1;
+            float a0 = readCh (c0, v.pos);
+            float a1 = readCh (c1, v.pos);
 
-            const float fr = (float) (v.pos - ip);
-            const float a0 = c0[ip] + (c0[i1] - c0[ip]) * fr;
-            const float a1 = c1[ip] + (c1[i1] - c1[ip]) * fr;
+            // equal-power crossfade across the loop seam
+            if (xf > 0 && v.pos >= (double) (le - xf) && v.pos < (double) le)
+            {
+                const float t = (float) ((v.pos - (double) (le - xf)) / (double) xf);
+                const float wm = std::cos (t * halfPi), wp = std::sin (t * halfPi);
+                const double pp = v.pos - (double) ll;
+                a0 = a0 * wm + readCh (c0, pp) * wp;
+                a1 = a1 * wm + readCh (c1, pp) * wp;
+            }
 
             float l, r;
-            switch (v.chanMode)
+            switch (chanMode)
             {
                 case 1:  l = r = a0; break;
                 case 2:  l = r = a1; break;
@@ -238,21 +378,23 @@ void MumsAudioProcessor::renderVoices (juce::AudioBuffer<float>& buf, int start,
                 default: l = a0; r = a1; break;
             }
 
-            const float g = v.env * v.velGain * masterGain;
+            float g = v.env * v.velGain * master;
+            if (! loop)
+            {
+                const int remaining = len - (int) v.pos;
+                if (remaining < 64) g *= (float) remaining / 64.f;   // avoid a click at the end of the file
+            }
             outL[i] += l * g;
             outR[i] += r * g;
 
-            v.pos += v.ratio;
-            if (v.loop)
-            {
-                const double loopLen = (double) (s.loopEnd - s.loopStart);
-                while (v.pos >= (double) s.loopEnd) v.pos -= loopLen;
-            }
+            v.pos += ratio;
+            if (loop)
+                while (v.pos >= (double) le) v.pos -= (double) ll;
         }
     }
 }
 
-void MumsAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+void SamplePlayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
@@ -273,16 +415,20 @@ void MumsAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         handleMessage (meta.getMessage());
     }
     renderVoices (buffer, pos, buffer.getNumSamples() - pos);
+
+    const int n = buffer.getNumSamples();
+    peakL.store (juce::jmax (peakL.load(), buffer.getMagnitude (0, 0, n)));
+    peakR.store (juce::jmax (peakR.load(), buffer.getMagnitude (1, 0, n)));
 }
 
 // ------------------------------------------------------------------ state / editor
-void MumsAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
+void SamplePlayerProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     if (auto xml = apvts.copyState().createXml())
         copyXmlToBinary (*xml, dest);
 }
 
-void MumsAudioProcessor::setStateInformation (const void* data, int size)
+void SamplePlayerProcessor::setStateInformation (const void* data, int size)
 {
     if (auto xml = getXmlFromBinary (data, size))
         if (xml->hasTagName (apvts.state.getType()))
@@ -294,12 +440,12 @@ void MumsAudioProcessor::setStateInformation (const void* data, int size)
         }
 }
 
-juce::AudioProcessorEditor* MumsAudioProcessor::createEditor()
+juce::AudioProcessorEditor* SamplePlayerProcessor::createEditor()
 {
-    return new MumsAudioProcessorEditor (*this);
+    return new SamplePlayerEditor (*this);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
-    return new MumsAudioProcessor();
+    return new SamplePlayerProcessor();
 }
