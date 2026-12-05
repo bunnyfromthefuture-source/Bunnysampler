@@ -1,0 +1,46 @@
+name: Build VST3
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure (macOS, universal)
+        if: runner.os == 'macOS'
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          VST=$(find build -maxdepth 6 -name "*.vst3" | head -1)
+          echo "Found: $VST"
+          mkdir -p out && cp -r "$VST" out/
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          VST=$(find build -maxdepth 6 -name "*.vst3" | head -1)
+          echo "Found: $VST"
+          mkdir -p out && ditto -c -k --keepParent "$VST" out/MUMS-Sampler-mac.vst3.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MUMS-Sampler-${{ runner.os }}
+          path: out/
