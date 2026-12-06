@@ -1,4 +1,5 @@
 #include "SampleLibrary.h"
+#include "SustainBuilder.h"
 #include <regex>
 #include <map>
 #include <set>
@@ -243,6 +244,11 @@ std::shared_ptr<Patch> loadPatch (const PatchDef& def, const std::function<bool(
     patch->name = def.name;
     patch->pitched = def.variation.pitched;
 
+    // plucked, struck and piano-like sounds fade away by themselves; bowed, blown and organ sounds do not
+    const bool decays = def.family == "Plucked Strings" || def.family == "Tuned Percussion"
+                        || def.family == "Percussion"
+                        || (def.family == "Keyboards" && ! def.name.startsWith ("Org"));
+
     for (auto& sd : def.variation.samples)
     {
         if (shouldCancel && shouldCancel()) return nullptr;
@@ -265,6 +271,28 @@ std::shared_ptr<Patch> loadPatch (const PatchDef& def, const std::function<bool(
             s->hasLoop = true; s->loopStart = lp.start; s->loopEnd = lp.end;
         }
         s->lowKey = s->highKey = s->root;
+
+        if (s->hasLoop)
+        {
+            sustain::Channels x ((size_t) ch, std::vector<float> ((size_t) len));
+            for (int c = 0; c < ch; ++c)
+                std::copy (s->audio.getReadPointer (c), s->audio.getReadPointer (c) + len, x[(size_t) c].begin());
+
+            const double rootHz = patch->pitched ? 440.0 * std::pow (2.0, (s->root - 69) / 12.0) : 0.0;
+            auto res = sustain::build (x, s->sampleRate, s->loopStart, s->loopEnd, rootHz, decays,
+                                       (juce::uint32) (s->root * 7919 + len));
+            s->loopDecayDbPerSec = res.decayDbPerSec;
+            if (res.ok)
+            {
+                const int n2 = (int) res.audio[0].size();
+                s->smoothAudio.setSize (ch, n2);
+                for (int c = 0; c < ch; ++c)
+                    s->smoothAudio.copyFrom (c, 0, res.audio[(size_t) c].data(), n2);
+                s->smoothStart = res.loopStart;
+                s->smoothEnd = res.loopEnd;
+                s->hasSmooth = true;
+            }
+        }
         patch->samples.push_back (std::move (s));
     }
 

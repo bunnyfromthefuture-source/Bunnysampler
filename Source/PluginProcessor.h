@@ -46,6 +46,16 @@ public:
     juce::String getStatus() const;
     bool isLoading() const { return loading.load(); }
 
+    // ---- presets (stored as small XML files in Documents/Sample Player '87/Presets) ----
+    static juce::File getPresetFolder();
+    static juce::File presetFileFor (const juce::String& name);
+    juce::Array<juce::File> listPresets() const;
+    juce::String getPresetName() const { return apvts.state.getProperty ("presetName", "").toString(); }
+    bool savePreset (const juce::String& name);
+    bool loadPreset (const juce::File& file);
+    void resetToDefaults();
+    void clearPresetName();
+
     juce::AudioProcessorValueTreeState apvts;
 
     // output peak, written by the audio thread, read-and-reset by the editor's meter
@@ -58,6 +68,10 @@ private:
     struct Voice
     {
         const Sample* s = nullptr;
+        const juce::AudioBuffer<float>* buf = nullptr;   // original or rebuilt-sustain audio
+        int ls = 0, le = 0;                              // loop points of that buffer
+        bool hasLoop = false, smooth = false;
+        float loopGain = 1.f, decayMul = 1.f;
         double pos = 0.0, ratio = 1.0;
         float velGain = 1.f;
         Stage stage = Stage::Attack;
@@ -107,6 +121,8 @@ private:
     std::atomic<float>* pVelocity = nullptr;
     std::atomic<float>* pChannel = nullptr;
     std::atomic<float>* pLoop = nullptr;
+    std::atomic<float>* pSmooth = nullptr;
+    std::atomic<float>* pNatural = nullptr;
 
     juce::ThreadPool pool { 1 };
 

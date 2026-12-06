@@ -72,6 +72,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout SamplePlayerProcessor::creat
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "channel", 1 }, "Channels",
                  StringArray { "Stereo", "Left (dry)", "Right (ambient)", "Mono" }, 0));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "loop", 1 }, "Sustain loop", true));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "smooth", 1 }, "Smooth sustain", true));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "natural", 1 }, "Natural fade",
+                 NormalisableRange<float> (0.f, 100.f, 1.f), 100.f,
+                 Attr().withStringFromValueFunction (pctText).withValueFromStringFunction (pctParse)));
     return { p.begin(), p.end() };
 }
 
@@ -89,6 +93,8 @@ SamplePlayerProcessor::SamplePlayerProcessor()
     pVelocity = apvts.getRawParameterValue ("velocity");
     pChannel  = apvts.getRawParameterValue ("channel");
     pLoop     = apvts.getRawParameterValue ("loop");
+    pSmooth   = apvts.getRawParameterValue ("smooth");
+    pNatural  = apvts.getRawParameterValue ("natural");
 }
 
 SamplePlayerProcessor::~SamplePlayerProcessor()
@@ -207,7 +213,15 @@ void SamplePlayerProcessor::startVoice (int note, int velocity)
     const float sens = pVelocity->load() * 0.01f;
     const float vg = std::pow ((float) velocity / 127.f, 0.8f);
 
+    const bool smooth = best->hasSmooth && pSmooth->load() > 0.5f;
     slot->s = best;
+    slot->smooth = smooth;
+    slot->buf = smooth ? &best->smoothAudio : &best->audio;
+    slot->ls = smooth ? best->smoothStart : best->loopStart;
+    slot->le = smooth ? best->smoothEnd : best->loopEnd;
+    slot->hasLoop = smooth || best->hasLoop;
+    slot->loopGain = 1.f;
+    slot->decayMul = (float) std::pow (10.0, -(pNatural->load() * 0.01 * best->loopDecayDbPerSec) / (20.0 * currentSR));
     slot->pos = 0.0;
     slot->ratio = (audioPatch->pitched ? std::pow (2.0, (note - best->root) / 12.0) : 1.0)
                   * best->sampleRate / currentSR;
@@ -320,14 +334,15 @@ void SamplePlayerProcessor::renderVoices (juce::AudioBuffer<float>& buf, int sta
     {
         if (! v.active || v.s == nullptr) continue;
 
-        const Sample& s = *v.s;
-        const int len = s.audio.getNumSamples();
-        const float* c0 = s.audio.getReadPointer (0);
-        const float* c1 = s.audio.getNumChannels() > 1 ? s.audio.getReadPointer (1) : c0;
+        const auto& audio = *v.buf;
+        const int len = audio.getNumSamples();
+        const float* c0 = audio.getReadPointer (0);
+        const float* c1 = audio.getNumChannels() > 1 ? audio.getReadPointer (1) : c0;
 
-        const bool loop = loopOn && s.hasLoop;
-        const int ls = s.loopStart, le = s.loopEnd, ll = le - ls;
-        const int xf = loop ? juce::jmin (ep.xfSamples, ls, ll / 2) : 0;
+        const bool loop = loopOn && v.hasLoop;
+        const int ls = v.ls, le = v.le, ll = le - ls;
+        // a rebuilt sustain is already seamless; only the stored loops need a crossfade
+        const int xf = (loop && ! v.smooth) ? juce::jmin (ep.xfSamples, ls, ll / 2) : 0;
         const double ratio = v.ratio * bend;
 
         auto idx = [&] (int k)
@@ -379,6 +394,12 @@ void SamplePlayerProcessor::renderVoices (juce::AudioBuffer<float>& buf, int sta
             }
 
             float g = v.env * v.velGain * master;
+            if (loop && v.pos >= (double) ls)
+            {
+                v.loopGain *= v.decayMul;                       // natural fade of held, decaying sounds
+                if (v.loopGain < 1.0e-4f) { v.active = false; break; }
+                g *= v.loopGain;
+            }
             if (! loop)
             {
                 const int remaining = len - (int) v.pos;
@@ -419,6 +440,91 @@ void SamplePlayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     const int n = buffer.getNumSamples();
     peakL.store (juce::jmax (peakL.load(), buffer.getMagnitude (0, 0, n)));
     peakR.store (juce::jmax (peakR.load(), buffer.getMagnitude (1, 0, n)));
+}
+
+// ------------------------------------------------------------------ presets
+juce::File SamplePlayerProcessor::getPresetFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+               .getChildFile ("Sample Player '87").getChildFile ("Presets");
+}
+
+juce::File SamplePlayerProcessor::presetFileFor (const juce::String& name)
+{
+    return getPresetFolder().getChildFile (juce::File::createLegalFileName (name) + ".s87preset");
+}
+
+juce::Array<juce::File> SamplePlayerProcessor::listPresets() const
+{
+    auto files = getPresetFolder().findChildFiles (juce::File::findFiles, false, "*.s87preset");
+    files.sort();
+    return files;
+}
+
+bool SamplePlayerProcessor::savePreset (const juce::String& nameIn)
+{
+    const auto name = nameIn.trim();
+    if (name.isEmpty()) return false;
+
+    auto folder = getPresetFolder();
+    if (! folder.createDirectory().wasOk()) return false;
+
+    juce::XmlElement xml ("S87Preset");
+    xml.setAttribute ("name", name);
+    if (selectedPatch >= 0 && selectedPatch < (int) catalog.size())
+        xml.setAttribute ("instrument", catalog[(size_t) selectedPatch].name);
+
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm))
+        {
+            auto* e = xml.createNewChildElement ("PARAM");
+            e->setAttribute ("id", rp->paramID);
+            e->setAttribute ("value", (double) rp->convertFrom0to1 (rp->getValue()));
+        }
+
+    if (! xml.writeTo (presetFileFor (name))) return false;
+
+    apvts.state.setProperty ("presetName", name, nullptr);
+    sendChangeMessage();
+    return true;
+}
+
+bool SamplePlayerProcessor::loadPreset (const juce::File& file)
+{
+    auto xml = juce::XmlDocument::parse (file);
+    if (xml == nullptr || ! xml->hasTagName ("S87Preset")) return false;
+
+    for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+        if (auto* rp = apvts.getParameter (e->getStringAttribute ("id")))
+            rp->setValueNotifyingHost (rp->convertTo0to1 ((float) e->getDoubleAttribute ("value")));
+
+    const auto instrument = xml->getStringAttribute ("instrument");
+    if (instrument.isNotEmpty())
+        for (int i = 0; i < (int) catalog.size(); ++i)
+            if (catalog[(size_t) i].name == instrument)
+            {
+                if (i != selectedPatch) selectPatch (i);
+                break;
+            }
+
+    apvts.state.setProperty ("presetName", xml->getStringAttribute ("name", file.getFileNameWithoutExtension()), nullptr);
+    sendChangeMessage();
+    return true;
+}
+
+void SamplePlayerProcessor::resetToDefaults()
+{
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm))
+            rp->setValueNotifyingHost (rp->getDefaultValue());
+    apvts.state.setProperty ("presetName", "", nullptr);
+    sendChangeMessage();
+}
+
+void SamplePlayerProcessor::clearPresetName()
+{
+    apvts.state.setProperty ("presetName", "", nullptr);
+    sendChangeMessage();
 }
 
 // ------------------------------------------------------------------ state / editor

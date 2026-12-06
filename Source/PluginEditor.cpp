@@ -2,7 +2,7 @@
 
 namespace
 {
-constexpr int kW = 980, kH = 560;
+constexpr int kW = 980, kH = 600;
 constexpr float kRotStart = 1.2f * juce::MathConstants<float>::pi;
 constexpr float kRotEnd   = 2.8f * juce::MathConstants<float>::pi;
 
@@ -14,6 +14,7 @@ public:
 
     LcdDisplay() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
     void setText (const juce::String& t) { text = t; repaint(); }
+    void setFontSize (float s) { fontSize = s; repaint(); }
 
     void paint (juce::Graphics& g) override
     {
@@ -26,7 +27,7 @@ public:
         g.fillRoundedRectangle (in, 4.f);
 
         g.setColour (vin::lcdText);
-        g.setFont (vin::boldFont (22.f));
+        g.setFont (vin::boldFont (fontSize));
         g.drawFittedText (text, in.reduced (12.f, 2.f).toNearestInt().withTrimmedRight (26),
                           juce::Justification::centredLeft, 1, 0.7f);
 
@@ -40,6 +41,7 @@ public:
 
 private:
     juce::String text;
+    float fontSize = 22.f;
 };
 
 // ------------------------------------------------------------ knob + caption
@@ -193,16 +195,38 @@ public:
     explicit MainPanel (SamplePlayerProcessor& p)
         : proc (p), graph (p.apvts),
           attack ("ATTACK"), decay ("DECAY"), sustain ("SUSTAIN"), release ("RELEASE"), knee ("KNEE"),
-          gain ("GAIN"), xfade ("XFADE"), velocity ("VELOCITY")
+          gain ("GAIN"), xfade ("XFADE"), velocity ("VELOCITY"), natural ("NATURAL")
     {
-        for (auto* c : std::initializer_list<juce::Component*> { &lcd, &prev, &next, &folder, &attack, &decay,
-                                                                  &sustain, &release, &knee, &gain, &xfade,
-                                                                  &velocity, &channel, &loop, &graph, &meter, &info })
+        for (auto* c : std::initializer_list<juce::Component*> { &lcd, &prev, &next, &folder, &presetLcd,
+                                                                  &presetPrev, &presetNext, &saveButton,
+                                                                  &presetEdit, &attack, &decay, &sustain,
+                                                                  &release, &knee, &gain, &xfade, &velocity,
+                                                                  &natural, &channel, &loop, &smooth,
+                                                                  &graph, &meter, &info })
             addAndMakeVisible (*c);
+
+        presetLcd.setFontSize (17.f);
+        presetEdit.setVisible (false);
 
         lcd.onClick = [this] { showMenu(); };
         prev.onClick = [this] { step (-1); };
         next.onClick = [this] { step (+1); };
+
+        presetLcd.onClick = [this] { showPresetMenu(); };
+        presetPrev.onClick = [this] { stepPreset (-1); };
+        presetNext.onClick = [this] { stepPreset (+1); };
+        saveButton.onClick = [this] { saveClicked(); };
+
+        presetEdit.setFont (vin::boldFont (17.f));
+        presetEdit.setColour (juce::TextEditor::backgroundColourId, vin::lcdFill);
+        presetEdit.setColour (juce::TextEditor::textColourId, vin::lcdText);
+        presetEdit.setColour (juce::TextEditor::outlineColourId, vin::bezel);
+        presetEdit.setColour (juce::TextEditor::focusedOutlineColourId, vin::orangeDark);
+        presetEdit.setColour (juce::CaretComponent::caretColourId, vin::lcdText);
+        presetEdit.setInputRestrictions (40);
+        presetEdit.setIndents (14, 8);
+        presetEdit.onReturnKey = [this] { commitSave(); };
+        presetEdit.onEscapeKey = [this] { cancelSave(); };
 
         folder.onClick = [this]
         {
@@ -239,8 +263,10 @@ public:
         aGain     = std::make_unique<SA> (a, "gain",     gain.slider);
         aXfade    = std::make_unique<SA> (a, "xfade",    xfade.slider);
         aVelocity = std::make_unique<SA> (a, "velocity", velocity.slider);
+        aNatural  = std::make_unique<SA> (a, "natural",  natural.slider);
         aChannel  = std::make_unique<SA> (a, "channel",  channel);
         aLoop     = std::make_unique<BA> (a, "loop",     loop);
+        aSmooth   = std::make_unique<BA> (a, "smooth",   smooth);
 
         auto setDefault = [&] (Knob& k, const char* id)
         {
@@ -249,7 +275,7 @@ public:
         };
         setDefault (attack, "attack");   setDefault (decay, "decay");     setDefault (sustain, "sustain");
         setDefault (release, "release"); setDefault (knee, "knee");       setDefault (gain, "gain");
-        setDefault (xfade, "xfade");     setDefault (velocity, "velocity");
+        setDefault (xfade, "xfade");     setDefault (velocity, "velocity"); setDefault (natural, "natural");
 
         setSize (kW, kH);
         proc.addChangeListener (this);
@@ -265,25 +291,37 @@ public:
 
     void resized() override
     {
-        lcd.setBounds (24, 34, 520, 46);
-        prev.setBounds (556, 38, 38, 38);
-        next.setBounds (604, 38, 38, 38);
-        folder.setBounds (556, 92, 90, 26);
+        // instrument + preset section
+        lcd.setBounds (24, 34, 420, 46);
+        prev.setBounds (456, 38, 38, 38);
+        next.setBounds (508, 38, 38, 38);
+        folder.setBounds (562, 38, 94, 38);
 
+        presetLcd.setBounds (24, 92, 420, 40);
+        presetEdit.setBounds (24, 92, 420, 40);
+        presetPrev.setBounds (456, 94, 38, 36);
+        presetNext.setBounds (508, 94, 38, 36);
+        saveButton.setBounds (562, 94, 94, 36);
+
+        // envelope section
         auto place = [] (Knob& k, int x, int y, int w = 88) { k.setBounds (x, y, w, 162); };
-        place (attack, 16, 164);  place (decay, 104, 164);  place (sustain, 192, 164);
-        place (release, 280, 164); place (knee, 368, 164);
-        graph.setBounds (466, 170, 198, 150);
+        place (attack, 16, 204);  place (decay, 104, 204);  place (sustain, 192, 204);
+        place (release, 280, 204); place (knee, 368, 204);
+        graph.setBounds (466, 210, 198, 150);
 
-        place (gain, 692, 164, 130);
-        meter.setBounds (836, 172, 128, 148);
+        // output section
+        place (gain, 692, 204, 130);
+        meter.setBounds (836, 212, 128, 148);
 
-        channel.setBounds (46, 382, 100, 100);
-        place (xfade, 190, 372);
-        place (velocity, 282, 372);
-        loop.setBounds (388, 428, 110, 28);
+        // playback section
+        channel.setBounds (46, 422, 100, 100);
+        place (xfade, 176, 412, 80);
+        place (velocity, 256, 412, 80);
+        place (natural, 336, 412, 80);
+        loop.setBounds (420, 452, 84, 28);
+        smooth.setBounds (420, 486, 84, 28);
 
-        info.setBounds (528, 380, 432, 160);
+        info.setBounds (528, 420, 432, 160);
     }
 
     void paint (juce::Graphics& g) override
@@ -308,25 +346,30 @@ public:
             }
         };
 
-        panelBox ({ 8, 8, 664, 120 },   "INSTRUMENT");
-        panelBox ({ 680, 8, 292, 120 }, {});
-        panelBox ({ 8, 136, 664, 206 }, "AMPLITUDE ENVELOPE");
-        panelBox ({ 680, 136, 292, 206 }, "OUTPUT");
-        panelBox ({ 8, 350, 500, 202 }, "PLAYBACK");
-        panelBox ({ 516, 350, 456, 202 }, "SAMPLE MAP");
+        panelBox ({ 8, 8, 664, 160 },    "INSTRUMENT  /  PRESET");
+        panelBox ({ 680, 8, 292, 160 },  {});
+        panelBox ({ 8, 176, 664, 206 },  "AMPLITUDE ENVELOPE");
+        panelBox ({ 680, 176, 292, 206 }, "OUTPUT");
+        panelBox ({ 8, 390, 500, 202 },  "PLAYBACK");
+        panelBox ({ 516, 390, 456, 202 }, "SAMPLE MAP");
 
-        // arrow pads
-        for (int x : { 552, 600 })
+        // arrow pads (instrument row and preset row)
+        auto pads = [&] (int y, int h)
         {
-            const auto pad = Rectangle<float> ((float) x, 34.f, 46.f, 46.f);
-            g.setColour (vin::bezel);
-            g.fillRoundedRectangle (pad, 6.f);
-            g.setGradientFill (ColourGradient::vertical (vin::panelTop, pad.getY() + 2.f, vin::panelEdge, pad.getBottom() - 2.f));
-            g.fillRoundedRectangle (pad.reduced (2.f), 4.5f);
-        }
+            for (int x : { 452, 504 })
+            {
+                const auto pad = Rectangle<float> ((float) x, (float) y, 46.f, (float) h);
+                g.setColour (vin::bezel);
+                g.fillRoundedRectangle (pad, 6.f);
+                g.setGradientFill (ColourGradient::vertical (vin::panelTop, pad.getY() + 2.f, vin::panelEdge, pad.getBottom() - 2.f));
+                g.fillRoundedRectangle (pad.reduced (2.f), 4.5f);
+            }
+        };
+        pads (34, 46);
+        pads (92, 40);
 
         // status line with LED
-        const Rectangle<float> led (28.f, 94.f, 12.f, 12.f);
+        const Rectangle<float> led (28.f, 148.f, 12.f, 12.f);
         const bool loading = proc.isLoading();
         const bool lit = loading ? blink : (proc.getSelectedPatch() >= 0);
         if (lit) { g.setColour (vin::ledOn.withAlpha (0.28f)); g.fillEllipse (led.expanded (5.f)); }
@@ -337,21 +380,18 @@ public:
 
         g.setColour (vin::ink);
         g.setFont (vin::boldFont (12.5f));
-        g.drawText (status, Rectangle<int> (52, 88, 490, 18), Justification::centredLeft, true);
-        g.setColour (vin::inkSoft);
-        g.setFont (vin::plainFont (11.f));
-        g.drawText (pathText, Rectangle<int> (52, 106, 490, 16), Justification::centredLeft, true);
+        g.drawText (status, Rectangle<int> (52, 142, 600, 24), Justification::centredLeft, true);
 
         // logo
         g.setColour (vin::ink);
         g.setFont (vin::boldFont (28.f));
-        g.drawFittedText ("Sample Player '87", Rectangle<int> (696, 40, 260, 40), Justification::centred, 1, 0.6f);
+        g.drawFittedText ("Sample Player '87", Rectangle<int> (696, 58, 260, 40), Justification::centred, 1, 0.6f);
         g.setColour (vin::ink.withAlpha (0.55f));
-        g.fillRect (700, 34, 252, 2);
-        g.fillRect (700, 84, 252, 2);
+        g.fillRect (700, 50, 252, 2);
+        g.fillRect (700, 104, 252, 2);
         g.setColour (vin::inkSoft);
         g.setFont (vin::boldFont (11.f));
-        g.drawText ("SAMPLE LIBRARY PLAYER", Rectangle<int> (696, 92, 260, 16), Justification::centred);
+        g.drawText ("SAMPLE LIBRARY PLAYER", Rectangle<int> (696, 114, 260, 16), Justification::centred);
 
         // channel selector legend
         const char* names[4] = { "STEREO", "L (DRY)", "R (AMB)", "MONO" };
@@ -367,7 +407,7 @@ public:
         }
         g.setColour (vin::ink);
         g.setFont (vin::boldFont (12.f));
-        g.drawText ("CHANNELS", Rectangle<int> (36, 514, 120, 20), Justification::centred);
+        g.drawText ("CHANNELS", Rectangle<int> (36, 554, 120, 20), Justification::centred);
     }
 
 private:
@@ -385,20 +425,23 @@ private:
         meter.setLevels (heldL, heldR);
 
         float sum = 0.f;
+        int k = 1;
         for (auto* id : { "attack", "decay", "sustain", "release", "knee" })
-            sum += *proc.apvts.getRawParameterValue (id) * (1.f + (float) sum * 0.0001f);
+            sum += proc.apvts.getRawParameterValue (id)->load() * (float) k++;
         if (std::abs (sum - lastParamSum) > 1.0e-6f) { lastParamSum = sum; graph.repaint(); }
 
-        if (proc.isLoading() && ++blinkCount >= 8) { blinkCount = 0; blink = ! blink; repaint (20, 86, 30, 24); }
+        if (proc.isLoading() && ++blinkCount >= 8) { blinkCount = 0; blink = ! blink; repaint (20, 140, 30, 28); }
     }
 
     void refreshFromProcessor()
     {
         const auto& cat = proc.getCatalog();
         const int sel = proc.getSelectedPatch();
-        lcd.setText (sel >= 0 && sel < (int) cat.size() ? cat[(size_t) sel].name : "-- NO INSTRUMENT --");
+        lcd.setText (sel >= 0 && sel < (int) cat.size() ? cat[(size_t) sel].name : juce::String ("-- NO INSTRUMENT --"));
         status = proc.getStatus();
-        pathText = proc.getLibraryFolder().getFullPathName();
+
+        const auto pn = proc.getPresetName();
+        presetLcd.setText ("PRESET:  " + (pn.isEmpty() ? juce::String ("INIT") : pn));
 
         if (sel != lastInfoPatch)
         {
@@ -426,6 +469,7 @@ private:
         repaint();
     }
 
+    // ---- instruments ----
     void step (int delta)
     {
         const int n = (int) proc.getCatalog().size();
@@ -462,26 +506,122 @@ private:
                             });
     }
 
+    // ---- presets ----
+    juce::String defaultPresetName() const
+    {
+        const auto& cat = proc.getCatalog();
+        const int sel = proc.getSelectedPatch();
+        const juce::String base = (sel >= 0 && sel < (int) cat.size()) ? cat[(size_t) sel].name : juce::String ("Preset");
+        for (int n = 1; n < 1000; ++n)
+        {
+            const auto name = base + " " + juce::String (n);
+            if (! SamplePlayerProcessor::presetFileFor (name).existsAsFile()) return name;
+        }
+        return base;
+    }
+
+    void saveClicked()
+    {
+        if (editingPreset) { commitSave(); return; }
+        editingPreset = true;
+        saveButton.setButtonText ("OK");
+        presetEdit.setText (proc.getPresetName().isEmpty() ? defaultPresetName() : proc.getPresetName(), false);
+        presetEdit.setVisible (true);
+        presetEdit.toFront (true);
+        presetEdit.grabKeyboardFocus();
+        presetEdit.selectAll();
+    }
+
+    void commitSave()
+    {
+        auto name = presetEdit.getText().trim();
+        if (name.isEmpty()) name = defaultPresetName();
+        proc.savePreset (name);
+        endEditing();
+    }
+
+    void cancelSave() { endEditing(); }
+
+    void endEditing()
+    {
+        editingPreset = false;
+        presetEdit.setVisible (false);
+        saveButton.setButtonText ("SAVE");
+    }
+
+    void stepPreset (int delta)
+    {
+        auto files = proc.listPresets();
+        if (files.isEmpty()) return;
+        int idx = -1;
+        for (int i = 0; i < files.size(); ++i)
+            if (files[i].getFileNameWithoutExtension() == proc.getPresetName()) { idx = i; break; }
+        const int n = files.size();
+        idx = idx < 0 ? (delta > 0 ? 0 : n - 1) : (idx + delta + n) % n;
+        proc.loadPreset (files[idx]);
+    }
+
+    void showPresetMenu()
+    {
+        auto files = proc.listPresets();
+        const auto current = proc.getPresetName();
+        const auto currentFile = SamplePlayerProcessor::presetFileFor (current);
+
+        juce::PopupMenu menu;
+        menu.addItem (1, "Init (default settings)");
+        menu.addSeparator();
+        if (files.isEmpty()) menu.addItem (9999, "(no saved presets yet - press SAVE)", false);
+        for (int i = 0; i < files.size(); ++i)
+            menu.addItem (100 + i, files[i].getFileNameWithoutExtension(), true,
+                          files[i].getFileNameWithoutExtension() == current);
+        menu.addSeparator();
+        menu.addItem (2, "Show presets folder");
+        menu.addItem (3, "Delete current preset", current.isNotEmpty() && currentFile.existsAsFile());
+
+        juce::Component::SafePointer<MainPanel> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetLcd).withMinimumWidth (presetLcd.getWidth()),
+                            [safe, files, currentFile] (int result)
+                            {
+                                if (safe == nullptr || result <= 0) return;
+                                if (result == 1) safe->proc.resetToDefaults();
+                                else if (result == 2)
+                                {
+                                    auto folder = SamplePlayerProcessor::getPresetFolder();
+                                    folder.createDirectory();
+                                    folder.revealToUser();
+                                }
+                                else if (result == 3)
+                                {
+                                    currentFile.moveToTrash();
+                                    safe->proc.clearPresetName();
+                                }
+                                else if (result >= 100 && result - 100 < files.size())
+                                    safe->proc.loadPreset (files[result - 100]);
+                            });
+    }
+
     SamplePlayerProcessor& proc;
 
-    LcdDisplay lcd;
+    LcdDisplay lcd, presetLcd;
     juce::ArrowButton prev { "prev", 0.5f, vin::ink }, next { "next", 0.0f, vin::ink };
-    juce::TextButton folder { "FOLDER" };
+    juce::ArrowButton presetPrev { "pprev", 0.5f, vin::ink }, presetNext { "pnext", 0.0f, vin::ink };
+    juce::TextButton folder { "SAMPLES" }, saveButton { "SAVE" };
+    juce::TextEditor presetEdit;
     EnvelopeGraph graph;
     LevelMeter meter;
-    Knob attack, decay, sustain, release, knee, gain, xfade, velocity;
+    Knob attack, decay, sustain, release, knee, gain, xfade, velocity, natural;
     juce::Slider channel;
-    juce::ToggleButton loop { "LOOP" };
+    juce::ToggleButton loop { "LOOP" }, smooth { "SMOOTH" };
     juce::TextEditor info;
     std::unique_ptr<juce::FileChooser> chooser;
 
-    std::unique_ptr<SA> aAttack, aDecay, aSustain, aRelease, aKnee, aGain, aXfade, aVelocity, aChannel;
-    std::unique_ptr<BA> aLoop;
+    std::unique_ptr<SA> aAttack, aDecay, aSustain, aRelease, aKnee, aGain, aXfade, aVelocity, aNatural, aChannel;
+    std::unique_ptr<BA> aLoop, aSmooth;
 
-    juce::String status, pathText;
+    juce::String status;
     int lastInfoPatch = -2;
     float heldL = -100.f, heldR = -100.f, lastParamSum = -1.f;
-    bool blink = false;
+    bool blink = false, editingPreset = false;
     int blinkCount = 0;
 };
 
@@ -494,7 +634,7 @@ SamplePlayerEditor::SamplePlayerEditor (SamplePlayerProcessor& p)
     addAndMakeVisible (*panel);
 
     setResizable (true, true);
-    setResizeLimits (588, 336, 1470, 840);
+    setResizeLimits (588, 360, 1470, 900);
     getConstrainer()->setFixedAspectRatio ((double) kW / (double) kH);
     setSize (kW, kH);
 }

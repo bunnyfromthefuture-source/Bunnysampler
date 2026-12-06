@@ -11,3 +11,11 @@ Build: push to GitHub -> Actions tab -> "Build Sample Player '87" -> download th
 Windows: copy "Sample Player '87.vst3" to C:\Program Files\Common Files\VST3\
 macOS: unzip, copy to ~/Library/Audio/Plug-Ins/VST3/ then run
        xattr -dr com.apple.quarantine "$HOME/Library/Audio/Plug-Ins/VST3/Sample Player '87.vst3"
+
+Presets: press SAVE (type a name, Enter or OK). Presets are plain files in
+Documents/Sample Player '87/Presets and store the instrument plus every knob.
+Click the PRESET display for the list, or use the arrows. "Show presets folder" opens the folder.
+
+Smooth sustain: with SMOOTH on, short stored loops are replaced at load time by a long, seamless sustain
+built from the steady part of each note. Turn SMOOTH off to hear the original loop points.
+NATURAL sets how much piano/plucked/struck sounds fade away by themselves while a key is held.

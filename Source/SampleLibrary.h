@@ -44,7 +44,16 @@ struct Sample
     int velLo = 1, velHi = 127;
     int layer = 0;
     bool hasLoop = false;
-    int loopStart = 0, loopEnd = 0;   // [start, end)
+    int loopStart = 0, loopEnd = 0;   // [start, end) - the loop stored in the file
+
+    // Rebuilt, seamless sustain (see SustainBuilder.h). Used when SMOOTH is on.
+    bool hasSmooth = false;
+    juce::AudioBuffer<float> smoothAudio;
+    int smoothStart = 0, smoothEnd = 0;
+
+    // How fast a held note should fade while looping (dB/s). 0 for sustained instruments;
+    // measured from the recording for piano, plucked and struck sounds.
+    float loopDecayDbPerSec = 0.f;
 };
 
 struct Patch
